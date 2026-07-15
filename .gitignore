@@ -1,0 +1,22 @@
+# Secrets — never commit
+.env
+.env.*
+
+# OS
+.DS_Store
+**/.DS_Store
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Third-party ElevenLabs skills (reference only; install via: npx skills add elevenlabs/skills)
+.claude/skills/
+
+# Per-video run content (large media / private customer videos).
+# Keep only the empty block-folder skeleton via .gitkeep files.
+runs/**
+!runs/**/
+!runs/**/.gitkeep

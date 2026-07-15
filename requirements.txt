@@ -1,0 +1,4 @@
+# Python deps for the dubbing pipeline. Install: pip install -r requirements.txt
+# System tools required (not pip): ffmpeg, ffprobe, yt-dlp
+elevenlabs>=2.56.0       # ElevenLabs SDK: Scribe v2 STT + TTS with timestamps
+mlx-whisper>=0.4.2       # local Whisper STT fallback (Apple Silicon)
