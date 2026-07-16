@@ -107,41 +107,77 @@ def generate(slug, voice=None, model=None):
     model = model or script.get("model_id") or config.MODEL_ID
     settings = dict(config.VOICE_SETTINGS)
 
-    segs = sorted(script["segments"], key=lambda s: s["start"])
+    segs = [s for s in sorted(script["segments"], key=lambda s: s["start"])
+            if s["adapted_en_for_dubbing"].strip()]
+
+    # SPAN-FILL: each sentence is anchored at its true start and STRETCHED to fill the
+    # original Spanish speech span (target_duration_seconds), so speech sits where the
+    # original had speech and silence appears only at real breath points. Bulk slow-down
+    # via ElevenLabs native `speed` (natural), residual via atempo; never cross the next
+    # anchor (window). next_text=None + native-slow => falling, non-expectant endings.
     report = []
     for idx, seg in enumerate(segs):
         i = seg["id"]
         text = seg["adapted_en_for_dubbing"].strip()
-        if not text:
-            print(f"[generate] seg {i:02d}: empty -> skipped", file=sys.stderr)
-            continue
-        nxt_start = float(segs[idx + 1]["start"]) if idx + 1 < len(segs) else master
-        window = max(nxt_start - float(seg["start"]), 0.3)
-        target = float(seg.get("target_duration_seconds", window))
-        # Stitch ONLY across genuine mid-sentence continuations. A clip that ends a
-        # sentence is generated standalone so it lands on a conclusive, falling tone
-        # (a real "breathe / move on" pause) instead of an expectant one — and so
-        # ElevenLabs doesn't add a trailing filler sound to bridge to next_text.
-        prev = segs[idx - 1]["adapted_en_for_dubbing"].strip() if idx > 0 else None
-        nxt = segs[idx + 1]["adapted_en_for_dubbing"].strip() if idx + 1 < len(segs) else None
-        prev_text = prev if (prev and not _terminal(prev)) else None
-        next_text = nxt if (nxt and not _terminal(text)) else None
-
+        start = float(seg["start"])
+        nxt = float(segs[idx + 1]["start"]) if idx + 1 < len(segs) else master
+        window = max(nxt - start, 0.4)
+        span = float(seg.get("target_duration_seconds") or window)
+        prev_text = (segs[idx - 1]["adapted_en_for_dubbing"].strip()[-200:]
+                     if idx > 0 else None)
         raw = str(p["audio"] / f"seg_{i:02d}.wav")
         fit = str(p["audio"] / f"seg_{i:02d}_fit.wav")
-        _eleven_tts(text, raw, voice, model, settings, api_key, prev_text, next_text)
-        factor, fitted, nat, flag = _fit(raw, fit, target, window)
-        report.append({"id": i, "target": round(target, 3), "window": round(window, 3),
-                       "natural": nat, "atempo": factor, "fitted": fitted,
-                       "flag": flag, "text": text})
-        print(f"[generate] seg {i:02d} target={target:.2f} win={window:.2f} nat={nat:.2f} "
-              f"atempo={factor:.3f} fit={fitted:.2f} -> {flag}", file=sys.stderr)
+
+        # Pass A @ natural speed -> measure natural duration.
+        _eleven_tts(text, raw, voice, model, {**settings, "speed": 1.0}, api_key, prev_text, None)
+        nat1 = ffprobe_duration(raw)
+
+        # Target duration: lengthen to the ES speech span if EN is shorter (fill the span);
+        # keep NATURAL if it already fits before the next anchor (never rush); only compress
+        # if it would otherwise overrun the next anchor.
+        if nat1 > window:
+            target = window                 # must compress: EN longer than the whole slot
+        elif nat1 < span and span <= window:
+            target = span                   # room to lengthen up to the ES speech span
+        else:
+            target = nat1                   # already fits before the next anchor -> keep natural
+        # Native speed to move duration toward `target` (speed<1 slows/lengthens, >1 shortens).
+        speed = max(config.NATIVE_SPEED_MIN,
+                    min(config.NATIVE_SPEED_MAX, nat1 / target if target else 1.0))
+        if abs(speed - 1.0) >= 0.01:                   # Pass B @ native speed
+            _eleven_tts(text, raw, voice, model, {**settings, "speed": round(speed, 3)},
+                        api_key, prev_text, None)
+        nat2 = ffprobe_duration(raw)
+
+        # Residual atempo to hit `target`, hard-bounded so it never crosses `window`.
+        a = nat2 / target if target else 1.0
+        flag = "ok"
+        if a < config.ATEMPO_MIN:                      # would over-lengthen -> accept a breath gap
+            a, flag = config.ATEMPO_MIN, "ok_gap"
+        a = max(a, nat2 / window)                      # GUARANTEE played <= window (never overrun)
+        if a > config.HARD_MAX_STRETCH:                # only reachable if EN too long -> trim text
+            flag = "TOO_LONG_condense_text"
+        if abs(a - 1.0) < 0.01:
+            sh(["cp", raw, fit])
+        else:
+            _atempo(raw, fit, a)
+        played = ffprobe_duration(fit)
+        report.append({"id": i, "start": round(start, 3), "span": round(span, 3),
+                       "window": round(window, 3), "native_speed": round(speed, 3),
+                       "atempo": round(a, 3), "played": round(played, 3),
+                       "gap_after": round(max(window - played, 0.0), 3), "flag": flag,
+                       "text": text})
+        print(f"[generate] seg {i:02d} start={start:.1f} span={span:.1f} win={window:.1f} "
+              f"nat={nat1:.1f} spd={speed:.2f} atempo={a:.2f} played={played:.1f} "
+              f"gap={max(window-played,0):.1f} -> {flag}", file=sys.stderr)
 
     write_json(p["fit_report"], report)
-    long = [e["id"] for e in report if e["flag"] == "TOO_LONG_condense_text"]
-    short = [e["id"] for e in report if e["flag"] == "short_add_filler"]
+    write_json(p["audio"] / "clips.json",
+               {"clips": [{"id": r["id"], "start": r["start"]} for r in report]})
+    long = [r["id"] for r in report if r["flag"] == "TOO_LONG_condense_text"]
+    total_gap = round(sum(r["gap_after"] for r in report), 1)
     save_manifest(slug, stage="generate", voice_id=voice, model_id=model,
-                  segments_generated=len(report), too_long=long, too_short=short)
-    print(f"[generate] {len(report)} segments. condense: {long or 'none'} | "
-          f"add-filler (short): {short or 'none'}", file=sys.stderr)
+                  clips=len(report), too_long=long, total_gap_s=total_gap)
+    print(f"[generate] {len(report)} clips. inserted-silence≈{total_gap}s. "
+          f"condense: {long or 'none'}", file=sys.stderr)
     return report
