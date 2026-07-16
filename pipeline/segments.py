@@ -49,26 +49,62 @@ def _new_group(s):
             "src_ids": [s["id"]], "words": list(s["words"])}
 
 
+def _sentence_final(text):
+    """True if the ES text already closes a sentence (terminal, not a colon)."""
+    return text.rstrip().rstrip('"”\'’)').rstrip().endswith((".", "!", "?"))
+
+
 def _group(clean_segs):
+    """Merge Whisper/Scribe fragments into COMPLETE-SENTENCE units. One TTS call
+    per whole sentence makes ElevenLabs land a conclusive falling ending; isolated
+    sub-fragments render an expectant/hanging tone. A unit closes when the ES text
+    is sentence-final, OR a real topic pause (TOPIC_GAP) intervenes, OR the length
+    cap is hit (force-split at the current fragment boundary)."""
     groups, cur = [], None
     for s in clean_segs:
         if cur is None:
             cur = _new_group(s)
             continue
         gap = s["start"] - cur["end"]
-        prev_final = cur["text_es"].rstrip().endswith((".", "!", "?", ":"))
         combined = s["end"] - cur["start"]
-        if gap <= config.GROUP_GAP and not prev_final and combined <= config.MAX_GROUP_DUR:
+        close = (_sentence_final(cur["text_es"])
+                 or gap >= config.TOPIC_GAP
+                 or combined > config.SENT_MAX_DUR)
+        if close:
+            groups.append(cur)
+            cur = _new_group(s)
+        else:
             cur["end"] = s["end"]
             cur["text_es"] = (cur["text_es"] + " " + s["text"].strip()).strip()
             cur["src_ids"].append(s["id"])
             cur["words"].extend(s["words"])
-        else:
-            groups.append(cur)
-            cur = _new_group(s)
     if cur:
         groups.append(cur)
-    return groups
+    # fold a dangling short non-final lead-in ("Entonces,") into the next unit
+    merged = []
+    for g in groups:
+        if (merged and (g["start"] - merged[-1]["end"]) < config.TOPIC_GAP
+                and (merged[-1]["end"] - merged[-1]["start"]) < config.MIN_UNIT_DUR
+                and not _sentence_final(merged[-1]["text_es"])):
+            prev = merged.pop()
+            g = {"start": prev["start"], "end": g["end"],
+                 "text_es": (prev["text_es"] + " " + g["text_es"]).strip(),
+                 "src_ids": prev["src_ids"] + g["src_ids"],
+                 "words": prev["words"] + g["words"]}
+        merged.append(g)
+    # Fold a unit whose WINDOW (start -> next unit's start) is too tight to ever hold
+    # even a short clip (e.g. a fast tab-label "Personal Information." before the next
+    # sentence) forward into that next unit, so the merged clip gets a real window.
+    out = []
+    for g in merged:
+        if out and (g["start"] - out[-1]["start"]) < config.MIN_WINDOW:
+            prev = out.pop()
+            g = {"start": prev["start"], "end": g["end"],
+                 "text_es": (prev["text_es"] + " " + g["text_es"]).strip(),
+                 "src_ids": prev["src_ids"] + g["src_ids"],
+                 "words": prev["words"] + g["words"]}
+        out.append(g)
+    return out
 
 
 def _tone(text, idx, total):
@@ -114,11 +150,14 @@ def build_segments(slug):
         "voice_id": man.get("voice_id") or config.DEFAULT_VOICE_ID,
         "model_id": config.MODEL_ID,
         "segments": [
-            # flow pacing: target the ORIGINAL spoken length so the dub breathes like
-            # the source; `window` (gap to next start) is the hard cap enforced in TTS.
+            # span-fill pacing: write English sized to word_budget so it FILLS the
+            # ES speech span at a comfortable pace (leaving silence only where the
+            # presenter actually paused). `window` (gap to next start) is the hard
+            # cap enforced in TTS so a clip can never overrun the next anchor.
             {"id": u["id"], "start": u["start"],
              "target_duration_seconds": u["spoken_es_seconds"],
              "window_seconds": u["target_duration_seconds"],
+             "word_budget": max(2, round(u["spoken_es_seconds"] * config.WORDS_PER_SEC)),
              "tone": u["tone"], "original_es": u["text_es"],
              "adapted_en_for_dubbing": ""}
             for u in units

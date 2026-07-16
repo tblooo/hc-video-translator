@@ -22,10 +22,26 @@ def _category_from_title(title):
     return re.sub(r"[^A-Z0-9]+", "_", head.upper()).strip("_") or None
 
 
+def _normalize_category(cat):
+    """Normalize a user-supplied destination directory into UPPERCASE_UNDERSCORE
+    segments, preserving '/' for nested block folders (and stripping any path
+    traversal). Examples: "credits" -> "CREDITS"; "START_HERE/GUIDE1" ->
+    "START_HERE/GUIDE1"; "start here/guide 1" -> "START_HERE/GUIDE_1"."""
+    if not cat:
+        return None
+    parts = []
+    for seg in cat.replace("\\", "/").split("/"):
+        seg = re.sub(r"[^A-Za-z0-9]+", "_", seg).strip("_").upper()
+        if seg:                                        # drops "", ".", ".." -> no traversal
+            parts.append(seg)
+    return "/".join(parts) or None
+
+
 def ingest(url, slug=None, voice=None, src=None, tgt=None, category=None):
     title = _probe_title(url)
     base = slug or slugify(title)
-    cat = category or _category_from_title(title)      # auto-place under the block folder
+    # user-chosen destination directory wins; else auto-derive the block from the title
+    cat = _normalize_category(category) or _category_from_title(title)
     slug = f"{cat}/{base}" if cat else base
     voice = voice or config.DEFAULT_VOICE_ID
     src = src or config.SRC_LANG

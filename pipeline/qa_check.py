@@ -2,7 +2,7 @@
 import json
 import sys
 
-from .utils import (dub_clips, ffprobe_duration, final_video, load_manifest, paths,
+from .utils import (ffprobe_duration, final_video, load_manifest, paths,
                     read_json, save_manifest, sh)
 
 
@@ -26,7 +26,7 @@ def qa(slug):
     print(f"final mp4     : {d_fin:.3f}s  (Δ {abs(d_fin - master) * 1000:.0f} ms)")
     print(f"final streams : {streams}")
 
-    segs = sorted(dub_clips(slug), key=lambda s: s["start"])
+    segs = sorted(read_json(p["script_en"])["segments"], key=lambda s: s["start"])
     print("\n seg  start   window  spoken   end    next    overrun")
     rows, overruns = [], []
     for k, seg in enumerate(segs):

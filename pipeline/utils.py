@@ -68,17 +68,6 @@ def ensure_dirs(slug):
     return p
 
 
-def dub_clips(slug):
-    """The audio clips to assemble: TTS groups (04_audio/clips.json) if present,
-    else fall back to the raw script segments. Each item is {id, start}."""
-    p = paths(slug)
-    cj = p["audio"] / "clips.json"
-    if cj.exists():
-        return read_json(cj)["clips"]
-    segs = sorted(read_json(p["script_en"])["segments"], key=lambda s: s["start"])
-    return [{"id": s["id"], "start": s["start"]} for s in segs]
-
-
 def final_video(slug):
     base = slug.rsplit("/", 1)[-1]          # slug may be "CATEGORY/video-slug"
     return paths(slug)["final"] / f"{base}_en.mp4"
