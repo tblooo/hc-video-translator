@@ -8,7 +8,7 @@ import os
 import sys
 
 from . import config
-from .utils import (ffprobe_duration, final_video, load_manifest, paths,
+from .utils import (dub_clips, ffprobe_duration, final_video, load_manifest, paths,
                     read_json, save_manifest, sh)
 
 
@@ -17,29 +17,52 @@ def _silence(seconds, path):
         "-t", f"{max(seconds, 0.001):.4f}", "-c:a", "pcm_s16le", path])
 
 
+def _fade(in_wav, out_wav, fade_in, fade_out):
+    """Apply short in/out fades (length-preserving) so the clip eases into silence."""
+    d = ffprobe_duration(in_wav)
+    filt = []
+    if fade_in:
+        filt.append(f"afade=t=in:curve={config.FADE_CURVE_IN}:st=0:d={config.FADE_IN}")
+    if fade_out:
+        st = max(d - config.FADE_OUT, 0.0)
+        filt.append(f"afade=t=out:curve={config.FADE_CURVE_OUT}:st={st:.4f}:d={config.FADE_OUT}")
+    sh(["ffmpeg", "-y", "-i", in_wav, "-af", ",".join(filt), out_wav])
+
+
 def assemble(slug):
     p = paths(slug)
     man = load_manifest(slug)
     master = float(man.get("duration") or ffprobe_duration(p["original"]))
-    segs = sorted(read_json(p["script_en"])["segments"], key=lambda s: s["start"])
+    segs = sorted(dub_clips(slug), key=lambda s: s["start"])
 
     pieces, tmp = [], []
     cursor = 0.0
-    for seg in segs:
+    n = len(segs)
+    for idx, seg in enumerate(segs):
         i = seg["id"]
         fit = p["audio"] / f"seg_{i:02d}_fit.wav"
         if not fit.exists():
             continue
         start = float(seg["start"])
-        gap = start - cursor
-        if gap > 0.02:
-            sp = str(p["audio"] / f"_sil_{i:02d}.wav")
-            _silence(gap, sp); pieces.append(sp); tmp.append(sp)
-        elif gap < -0.05:
-            print(f"[assemble] WARNING seg {i} overlaps previous by {-gap:.2f}s",
+        d = ffprobe_duration(fit)
+        gap_before = start - cursor
+        next_start = float(segs[idx + 1]["start"]) if idx + 1 < n else master
+        gap_after = next_start - (start + d)
+        if gap_before < -0.05:
+            print(f"[assemble] WARNING seg {i} overlaps previous by {-gap_before:.2f}s",
                   file=sys.stderr)
-        pieces.append(str(fit))
-        cursor = start + ffprobe_duration(fit)
+        if gap_before > 0.02:
+            sp = str(p["audio"] / f"_sil_{i:02d}.wav")
+            _silence(gap_before, sp); pieces.append(sp); tmp.append(sp)
+        # smooth only at real silence boundaries; keep contiguous/stitched clips seamless
+        fade_in = gap_before > config.FADE_GAP_MIN
+        fade_out = gap_after > config.FADE_GAP_MIN
+        piece = str(fit)
+        if fade_in or fade_out:
+            fp = str(p["audio"] / f"_fade_{i:02d}.wav")
+            _fade(str(fit), fp, fade_in, fade_out); piece = fp; tmp.append(fp)
+        pieces.append(piece)
+        cursor = start + d
     tail = master - cursor
     if tail > 0.02:
         sp = str(p["audio"] / "_sil_tail.wav")
