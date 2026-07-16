@@ -1,7 +1,7 @@
 """Stage CLI for the ES->EN dubbing pipeline.
 
 Usage (run from repo root):
-  python -m pipeline.run ingest     <loom_url> [--slug S] [--voice V] [--src es] [--tgt en]
+  python -m pipeline.run ingest     <loom_url> [--category DIR] [--voice V] [--slug S] [--src es] [--tgt en]
   python -m pipeline.run transcribe <slug> [--model M] [--lang es]
   python -m pipeline.run segments   <slug>
   python -m pipeline.run generate   <slug> [--voice V] [--model M]
@@ -23,7 +23,8 @@ def main(argv=None):
     s = sub.add_parser("ingest"); s.add_argument("url")
     s.add_argument("--slug"); s.add_argument("--voice")
     s.add_argument("--src"); s.add_argument("--tgt")
-    s.add_argument("--category", help="block folder (else auto-derived from title prefix)")
+    s.add_argument("--category", help="destination directory; nested ok "
+                   "(e.g. START_HERE/GUIDE1); else auto-derived from the title prefix")
 
     s = sub.add_parser("transcribe"); s.add_argument("slug")
     s.add_argument("--model"); s.add_argument("--lang")

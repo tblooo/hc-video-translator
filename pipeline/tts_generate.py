@@ -27,11 +27,12 @@ def _eleven_tts(text, out_wav, voice_id, model_id, settings, api_key,
            f"?output_format={config.TTS_OUTPUT_FORMAT}")
     body = {"text": text, "model_id": model_id, "voice_settings": settings,
             "apply_text_normalization": config.APPLY_TEXT_NORMALIZATION}
-    if config.REQUEST_STITCHING:
-        if prev_text:
-            body["previous_text"] = prev_text
-        if next_text:
-            body["next_text"] = next_text
+    # previous_text conditions tone/pronunciation continuity; next_text is intentionally
+    # never set here (it makes the model hold an expectant, rising pre-pause contour).
+    if prev_text:
+        body["previous_text"] = prev_text
+    if next_text:
+        body["next_text"] = next_text
     req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
                                  headers={"xi-api-key": api_key,
                                           "Content-Type": "application/json",
@@ -73,15 +74,17 @@ def _fit(raw, fit, target, window):
     if must_fit:                                      # would overrun -> speed up (1% headroom)
         f = (nat / window) * 1.01
         if f > config.HARD_MAX_STRETCH:
-            f = config.HARD_MAX_STRETCH
+            f = config.HARD_MAX_STRETCH               # cap; NEVER truncate (would clip a word)
             flag = "TOO_LONG_condense_text"
+        elif f > config.MAX_STRETCH:
+            flag = "ok_fit_fast_aggressive"
         else:
             flag = "ok_fit_fast"
-    elif target > 0 and nat < target:                 # short -> slow to fill (flow)
+    elif target > 0 and nat < target:                 # short -> slow to fill the span
         f = max(nat / target, config.MIN_STRETCH)
         flag = "ok_fill_slow" if f < 0.98 else "ok"
         if nat / target < config.MIN_KEEP_RATIO:
-            flag = "short_add_filler"                 # still short after max slow-down
+            flag = "UNDERFILL_rewrite_longer"         # too little copy for the span -> add words
     else:                                             # fits naturally
         f = 1.0
     # never skip the speed-up when a line would otherwise overrun the next segment
@@ -117,15 +120,19 @@ def generate(slug, voice=None, model=None):
             continue
         nxt_start = float(segs[idx + 1]["start"]) if idx + 1 < len(segs) else master
         window = max(nxt_start - float(seg["start"]), 0.3)
-        target = float(seg.get("target_duration_seconds", window))
-        # Stitch ONLY across genuine mid-sentence continuations. A clip that ends a
-        # sentence is generated standalone so it lands on a conclusive, falling tone
-        # (a real "breathe / move on" pause) instead of an expectant one — and so
-        # ElevenLabs doesn't add a trailing filler sound to bridge to next_text.
-        prev = segs[idx - 1]["adapted_en_for_dubbing"].strip() if idx > 0 else None
-        nxt = segs[idx + 1]["adapted_en_for_dubbing"].strip() if idx + 1 < len(segs) else None
-        prev_text = prev if (prev and not _terminal(prev)) else None
-        next_text = nxt if (nxt and not _terminal(text)) else None
+        span = float(seg.get("target_duration_seconds", window))
+        target = min(config.FILL_FRAC * span, window)   # fill the ES speech span
+        # Conclusive endings (fix for expectant tones): pass previous_text for tone /
+        # pronunciation continuity, but NEVER next_text — next_text makes the model
+        # anticipate more and hold a rising/expectant contour into the pause. Each
+        # line is a COMPLETE sentence, so on its own it lands on a falling, final tone.
+        prev_text = None
+        for j in range(idx - 1, -1, -1):
+            pt = segs[j]["adapted_en_for_dubbing"].strip()
+            if pt:
+                prev_text = pt[-250:]                    # tail of the previous spoken line
+                break
+        next_text = None
 
         raw = str(p["audio"] / f"seg_{i:02d}.wav")
         fit = str(p["audio"] / f"seg_{i:02d}_fit.wav")
@@ -139,9 +146,9 @@ def generate(slug, voice=None, model=None):
 
     write_json(p["fit_report"], report)
     long = [e["id"] for e in report if e["flag"] == "TOO_LONG_condense_text"]
-    short = [e["id"] for e in report if e["flag"] == "short_add_filler"]
+    short = [e["id"] for e in report if e["flag"] == "UNDERFILL_rewrite_longer"]
     save_manifest(slug, stage="generate", voice_id=voice, model_id=model,
                   segments_generated=len(report), too_long=long, too_short=short)
     print(f"[generate] {len(report)} segments. condense: {long or 'none'} | "
-          f"add-filler (short): {short or 'none'}", file=sys.stderr)
+          f"underfill (rewrite longer): {short or 'none'}", file=sys.stderr)
     return report
